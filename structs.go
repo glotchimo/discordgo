@@ -300,6 +300,16 @@ type Invite struct {
 	ApproximateMemberCount   int `json:"approximate_member_count"`
 
 	ExpiresAt *time.Time `json:"expires_at"`
+
+	// RoleIDs is the role IDs to assign to users who accept this invite (used when creating).
+	// Requires MANAGE_ROLES permission; roles must be lower than the creator's highest role.
+	RoleIDs []string `json:"role_ids,omitempty"`
+
+	// Roles contains the roles that will be assigned to users who accept this invite (returned in responses).
+	Roles []*Role `json:"roles,omitempty"`
+
+	// Flags contains the invite flags (combined as a bitfield).
+	Flags int `json:"flags,omitempty"`
 }
 
 // ChannelType is the type of a Channel
