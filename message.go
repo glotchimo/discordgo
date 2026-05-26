@@ -253,6 +253,7 @@ type MessageSend struct {
 	StickerIDs      []string                `json:"sticker_ids"`
 	Flags           MessageFlags            `json:"flags,omitempty"`
 	Poll            *Poll                   `json:"poll,omitempty"`
+	Attachments     []*MessageAttachment    `json:"attachments,omitempty"`
 
 	// TODO: Remove this when compatibility is not required.
 	File *File `json:"-"`
