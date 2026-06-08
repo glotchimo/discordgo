@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -122,6 +123,12 @@ type Session struct {
 
 	// When nil, the session is not listening.
 	listening chan interface{}
+
+	// handshaking is true while Open is running its identify/resume handshake
+	// under the session lock. While set, onEvent must not drive a reconnect
+	// (CloseWithCode/reconnect relock the session and would deadlock); Open
+	// detects the op and returns an error so its caller retries instead.
+	handshaking atomic.Bool
 
 	// sequence tracks the current gateway api websocket sequence number
 	sequence *int64

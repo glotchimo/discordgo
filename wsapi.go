@@ -31,6 +31,12 @@ var bufferPool = sync.Pool{
 	},
 }
 
+// gatewayHandshakeTimeout bounds the blocking reads during Open's identify/
+// resume handshake. Without it, a half-open socket (common after a network
+// partition) leaves wsConn.ReadMessage blocked indefinitely, wedging Open and
+// any caller serialized behind the session lock.
+const gatewayHandshakeTimeout = 60 * time.Second
+
 // ErrWSAlreadyOpen is thrown when you attempt to open
 // a websocket that already is open.
 var ErrWSAlreadyOpen = errors.New("web socket already opened")
@@ -69,6 +75,9 @@ func (s *Session) Open() error {
 		return ErrWSAlreadyOpen
 	}
 
+	s.handshaking.Store(true)
+	defer s.handshaking.Store(false)
+
 	sequence := atomic.LoadInt64(s.sequence)
 
 	var gateway string
@@ -105,6 +114,13 @@ func (s *Session) Open() error {
 	s.wsConn.SetCloseHandler(func(code int, text string) error {
 		return nil
 	})
+
+	// Bound the handshake reads below so Open cannot block forever on a
+	// half-open socket. Cleared before the listen/heartbeat goroutines start,
+	// since those manage liveness via heartbeat ACK timeouts.
+	if err = s.wsConn.SetReadDeadline(time.Now().Add(gatewayHandshakeTimeout)); err != nil {
+		return err
+	}
 
 	defer func() {
 		// because of this, all code below must set err to the error
@@ -192,11 +208,27 @@ func (s *Session) Open() error {
 	if err != nil {
 		return err
 	}
+	// The gateway can answer the identify/resume with Op7 (Reconnect) or Op9
+	// (Invalid Session) instead of READY/RESUMED. onEvent deliberately does not
+	// drive the reconnect during the handshake (it would relock and deadlock),
+	// so unwind here and let the caller's reconnect loop retry. For a
+	// non-resumable Op9, onEvent has already cleared the session info so the
+	// retry identifies fresh.
+	if e.Operation == 7 || e.Operation == 9 {
+		err = fmt.Errorf("gateway requested reconnect during handshake (op %d)", e.Operation)
+		return err
+	}
 	if e.Type != `READY` && e.Type != `RESUMED` {
 		// This is not fatal, but it does not follow their API documentation.
 		s.log(LogWarning, "Expected READY/RESUMED, instead got:\n%#v\n", e)
 	}
 	s.log(LogInformational, "First Packet:\n%#v\n", e)
+
+	// Handshake done; hand the socket to listen/heartbeat, which rely on
+	// blocking reads without a deadline.
+	if err = s.wsConn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
 
 	s.log(LogInformational, "We are now connected to Discord, emitting connect event")
 	s.handleEvent(connectEventType, &Connect{})
@@ -626,6 +658,12 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Reconnect
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
+		// During Open's handshake the session lock is held; CloseWithCode and
+		// reconnect would relock and deadlock. Return and let Open detect the
+		// op and unwind so its caller retries.
+		if s.handshaking.Load() {
+			return e, nil
+		}
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
 		s.CloseWithCode(websocket.CloseServiceRestart)
 		s.reconnect()
@@ -635,9 +673,6 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Invalid Session
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
-		s.log(LogInformational, "Closing and reconnecting in response to Op9")
-		s.CloseWithCode(websocket.CloseServiceRestart)
-
 		var resumable bool
 		if err := json.Unmarshal(e.RawData, &resumable); err != nil {
 			s.log(LogError, "error unmarshalling invalid session event, %s", err)
@@ -651,6 +686,14 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 			atomic.StoreInt64(s.sequence, 0)
 		}
 
+		// See the Op7 note above: never relock during Open's handshake. Session
+		// info has already been cleared so Open's caller will identify fresh.
+		if s.handshaking.Load() {
+			return e, nil
+		}
+
+		s.log(LogInformational, "Closing and reconnecting in response to Op9")
+		s.CloseWithCode(websocket.CloseServiceRestart)
 		s.reconnect()
 		return e, nil
 	}
